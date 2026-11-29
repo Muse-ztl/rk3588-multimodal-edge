@@ -14,7 +14,7 @@
 - 规则层判断"人员进入危险区 / 人车过近 / 人员聚集"，LLM 只负责把确定的事实讲成人话
 - CV 线程和 LLM 线程异步，观测只保留最新一条，预警不会越积越旧
 - RKNN 输入输出走零拷贝；`--no-zero-copy` 可以切回旧路径做 A/B
-- 结果可以通过 `cpp/report` 的上报模块发给边缘管理端：自定义帧协议 + 心跳保活 + 断线重连 + 断网续传（模块独立可测，接进 `mm_edge` 只需三行，见下）
+- 结果通过 `cpp/report` 的上报模块发给边缘管理端：自定义帧协议 + 心跳保活 + 断线重连 + 断网续传；`--report-port` 打开
 
 ## 网络上报（cpp/report）
 
@@ -35,6 +35,17 @@ loopback 实测（WSL2 / Debug 构建）：
 [bench] 上报延迟  p50=0.07ms  p95=0.09ms  max=0.27ms  (n=1000)
 [bench] 断网期间: 待发 200 帧 / 54000 字节, 已丢弃 0
 [bench] 恢复后    重连=2 接收=200 / 期望=200
+```
+
+板端（Orange Pi 5 Pro / aarch64 / Release）跑同样 1000 帧：p50 **0.20ms**、p95 **1.06ms**，
+断网期间 200 帧恢复后 200/200 补齐。整机联调（20s 真实视频 + Qwen2.5-1.5B）：
+接收端 `frames=88 pings=4 protocol_errors=0 seq_gaps=0`，发送端 `submitted=88 sent=88 dropped=0`。
+
+打开上报：
+
+```bash
+./build/mm_edge --video ../data/demo_scene.mp4 --llm ~/rkllm_work/model/Qwen2.5-1.5B.rkllm \
+  --report-host 127.0.0.1 --report-port 9999
 ```
 
 细节见 [cpp/report/README.md](cpp/report/README.md)。
@@ -111,7 +122,7 @@ docs/NOTES.md         实现细节
 - LLM 是 Qwen2.5-1.5B 的 w8a8；w4a16 转换流程在 `docs/quantize_w4a16.md`，没有在板上跑
 - 只处理一路视频，不接摄像头流，也不做多轮对话
 - NPU 跑 backbone 时 CPU 跑 head，两段还没做流水线重叠
-- 上报模块目前是独立可测的库，还没接进 `mm_edge` 主流程（接入方式见 `cpp/report/README.md`）；
+- 上报模块默认关闭；给 `--report-port` 才会上报，不给时行为与接入前完全一致（它当初只在独立子目录里，现在已接进 `pipeline.cpp`）
   所以上面那些实测数字都是「模块自身」的数字，不是板端整机端到端
 
 ## 更多
