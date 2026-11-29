@@ -69,7 +69,8 @@ class ReportClient {
   void tick(int wait_ms);
 
   void start();
-  void stop();
+  // drain_ms > 0：退出前把待发缓存尽量发完（最多等这么久），避免最后几帧被丢掉。
+  void stop(int drain_ms = 2000);
   bool running() const { return running_.load(); }
 
   State state() const { return state_; }
@@ -93,6 +94,7 @@ class ReportClient {
   void handle_readable();
   void send_control(MsgType t);
   int next_backoff_ms();
+  void wake();
   void loop();
 
   ClientConfig cfg_;
@@ -114,7 +116,8 @@ class ReportClient {
   bool out_active_ = false;
 
   Clock::time_point last_send_{};
-  Clock::time_point last_pong_{};
+  Clock::time_point last_rx_{};    // 最后一次收到任何字节（活着的证据）
+  Clock::time_point last_ping_{};  // 最后一次主动发心跳
   Clock::time_point connect_deadline_{};
   Clock::time_point next_retry_{};
   bool retry_scheduled_ = false;
@@ -127,6 +130,8 @@ class ReportClient {
   std::thread thread_;
   std::atomic<bool> running_{false};
   std::atomic<bool> stop_{false};
+  std::atomic<bool> draining_{false};
+  Clock::time_point drain_deadline_{};
 };
 
 }  // namespace report

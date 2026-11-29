@@ -81,3 +81,8 @@ endif()
 
 # 网络上报模块：不依赖板端 SDK，任何时候都能编（含 x86 主机）。
 add_subdirectory(report)
+
+# 主程序接线：mm_edge 也上报（--report-port 给定时才真正启用）
+if(MM_BUILD_APP)
+  target_link_libraries(mm_edge PRIVATE mm_report)
+endif()

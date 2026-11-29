@@ -131,11 +131,11 @@ bool decode_observation(const std::vector<uint8_t>& payload, ObservationLite* ou
 
 Reporter::Reporter(ClientConfig cfg) : client_(std::move(cfg)) {}
 
-Reporter::~Reporter() { client_.stop(); }
+Reporter::~Reporter() { client_.stop(0); }
 
 void Reporter::start() { client_.start(); }
 
-void Reporter::stop() { client_.stop(); }
+void Reporter::stop(int drain_ms) { client_.stop(drain_ms); }
 
 void Reporter::publish(const Observation& obs) {
   client_.submit(encode_observation(obs, seq_.fetch_add(1)));

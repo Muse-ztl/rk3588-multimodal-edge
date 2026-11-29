@@ -51,14 +51,23 @@ ReportClient::ReportClient(ClientConfig cfg, NowFn clock)
   state_ = State::kOffline;
   const auto t = now();
   last_send_ = t;
-  last_pong_ = t;
+  last_rx_ = t;
+  last_ping_ = t;
 }
 
 ReportClient::~ReportClient() {
-  stop();
+  stop(2000);  // 即使调用方忘了 stop()，也尽量把缓存的帧冲出去
   if (wake_fd_ >= 0) {
     ::close(wake_fd_);
     wake_fd_ = -1;
+  }
+}
+
+void ReportClient::wake() {
+  if (wake_fd_ >= 0) {
+    const uint64_t one = 1;
+    ssize_t n = ::write(wake_fd_, &one, sizeof(one));
+    (void)n;  // 写满也无所谓，网络线程下一轮照样会 drain
   }
 }
 
@@ -67,38 +76,42 @@ void ReportClient::submit(const Frame& f) {
   item.f = f;
   item.enq = now();
   inbox_.push(std::move(item));
-  if (wake_fd_ >= 0) {
-    const uint64_t one = 1;
-    ssize_t n = ::write(wake_fd_, &one, sizeof(one));
-    (void)n;  // 写满也无所谓，网络线程下一轮照样会 drain
-  }
+  wake();
 }
 
 void ReportClient::start() {
   if (running_.exchange(true)) return;
   stop_.store(false);
+  draining_.store(false);
   thread_ = std::thread([this] { loop(); });
 }
 
-void ReportClient::stop() {
+void ReportClient::stop(int drain_ms) {
   if (!running_.exchange(false)) {
-    // 未启动或已停止；仍确保 fd 关闭
     close_fd();
     return;
   }
-  stop_.store(true);
-  if (wake_fd_ >= 0) {
-    const uint64_t one = 1;
-    ssize_t n = ::write(wake_fd_, &one, sizeof(one));
-    (void)n;
+  if (drain_ms > 0) {
+    // 让网络线程先把待发缓存冲干净，最多等 drain_ms
+    drain_deadline_ = now() + std::chrono::milliseconds(drain_ms);
+    draining_.store(true);
+  } else {
+    stop_.store(true);
   }
+  wake();
   if (thread_.joinable()) thread_.join();
+  draining_.store(false);
   close_fd();
 }
 
 void ReportClient::loop() {
   while (!stop_.load()) {
     tick(cfg_.poll_ms);
+    if (draining_.load()) {
+      // pending_ / out_ 是网络线程私有的，这里读不会和别的线程抢
+      const auto t = now();
+      if ((pending_.empty() && !out_active_) || t >= drain_deadline_) break;
+    }
   }
 }
 
@@ -110,7 +123,8 @@ void ReportClient::tick(int wait_ms) {
       retry_scheduled_ = false;
       if (connect_once()) {
         state_ = State::kConnecting;
-        last_pong_ = now();
+        last_rx_ = now();
+        last_ping_ = now();
         last_send_ = now();
       } else {
         go_offline();
@@ -169,7 +183,8 @@ void ReportClient::tick(int wait_ms) {
           go_offline();
         } else {
           state_ = State::kOnline;
-          last_pong_ = now();
+          last_rx_ = now();
+          last_ping_ = now();
           last_send_ = now();
           backoff_ms_ = 0;
           {
@@ -196,14 +211,17 @@ void ReportClient::tick(int wait_ms) {
 
   if (state_ == State::kOnline) {
     const auto t = now();
-    if (std::chrono::duration_cast<std::chrono::milliseconds>(t - last_pong_).count() >=
-        static_cast<long long>(cfg_.heartbeat_ms) * cfg_.heartbeat_miss) {
+    // 存活判据是「多久没收到任何字节」，而不是「多久没收到 pong」：
+    // 连续发数据的链路上对端很少回包，用 pong 判会把自己误判成断线。
+    const auto idle_rx =
+        std::chrono::duration_cast<std::chrono::milliseconds>(t - last_rx_).count();
+    if (idle_rx >= static_cast<long long>(cfg_.heartbeat_ms) * cfg_.heartbeat_miss) {
       go_offline();
     } else {
-      if (std::chrono::duration_cast<std::chrono::milliseconds>(t - last_send_).count() >=
-          cfg_.heartbeat_ms) {
-        send_control(MsgType::kPing);
-      }
+      // 心跳按固定周期发，与业务流量无关——否则一直有数据就永远不会发 ping
+      const auto since_ping =
+          std::chrono::duration_cast<std::chrono::milliseconds>(t - last_ping_).count();
+      if (since_ping >= cfg_.heartbeat_ms) send_control(MsgType::kPing);
       pump_out();
     }
   }
@@ -309,7 +327,10 @@ void ReportClient::send_control(MsgType t) {
     go_offline();
     return;
   }
-  if (n > 0) last_send_ = now();
+  if (n > 0) {
+    last_send_ = now();
+    if (t == MsgType::kPing) last_ping_ = now();
+  }
 }
 
 void ReportClient::pump_out() {
@@ -356,13 +377,13 @@ void ReportClient::handle_readable() {
   while (true) {
     ssize_t n = ::recv(fd_, buf, sizeof(buf), 0);
     if (n > 0) {
+      last_rx_ = now();  // 收到任何字节都算链路活着
       auto frames = decoder_.feed(buf, static_cast<size_t>(n));
       for (const auto& f : frames) {
         if (f.type == MsgType::kPing) {
           send_control(MsgType::kPong);
-        } else if (f.type == MsgType::kPong) {
-          last_pong_ = now();
         }
+        // kPong 不需要额外处理：上面那行 last_rx_ 已经把整帧算作"活着"的证据
       }
       if (decoder_.failed()) {
         {

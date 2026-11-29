@@ -195,6 +195,52 @@ TEST(Client, GoesOfflineWhenPongMissing) {
   EXPECT_EQ(c.state(), State::kOffline);
 }
 
+TEST(Client, StaysOnlineWhileDataFlowing) {
+  TestServer srv(true);
+  FakeClock fc;
+  ClientConfig cfg;
+  cfg.host = "127.0.0.1";
+  cfg.port = srv.port();
+  cfg.heartbeat_ms = 1000;
+  cfg.heartbeat_miss = 3;
+
+  ReportClient c(cfg, [&fc] { return fc.t; });
+  ASSERT_TRUE(wait_until([&] {
+    c.tick(5);
+    return c.state() == State::kOnline;
+  }));
+
+  // 业务数据持续在发、时钟推进 10 个心跳周期，不能被误判成断线。
+  // （旧实现只在"空闲"时才发 ping，连续发数据就永远不发 ping → 15s 后自己断开。）
+  for (int i = 0; i < 10; ++i) {
+    fc.advance_ms(1000);
+    c.submit(payload_frame(static_cast<uint32_t>(i), 32));
+    for (int k = 0; k < 5; ++k) c.tick(2);
+    ASSERT_EQ(c.state(), State::kOnline) << "第 " << i + 1 << " 个心跳周期被误判断线";
+  }
+  EXPECT_GT(srv.pings(), 0) << "数据一直在发时也应该照常发心跳";
+}
+
+TEST(Client, DrainsPendingOnStop) {
+  TestServer srv(true);
+  FakeClock fc;
+  ClientConfig cfg;
+  cfg.host = "127.0.0.1";
+  cfg.port = srv.port();
+  cfg.heartbeat_ms = 1000;
+
+  ReportClient c(cfg, [&fc] { return fc.t; });
+  c.start();
+  // 30 帧小于入队容量 64，不会被丢弃
+  for (uint32_t i = 0; i < 30; ++i) c.submit(payload_frame(i, 64));
+
+  // 立刻停：应该先把缓存冲出去再退
+  c.stop(3000);
+  EXPECT_EQ(c.stats().sent, 30u) << "stop() 没把待发缓存 flush 掉";
+  EXPECT_EQ(c.stats().pending_frames, 0u);
+  EXPECT_TRUE(wait_until([&] { return srv.frames() == 30; }, 2000));
+}
+
 TEST(Client, ReconnectsAfterBackoff) {
   TestServer srv(true);
   FakeClock fc;

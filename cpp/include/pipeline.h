@@ -14,6 +14,11 @@
 
 namespace mm {
 
+// 前向声明：只有 pipeline.cpp 需要 report 的头，别把网络依赖带进这个头文件
+namespace report {
+class Reporter;
+}  // namespace report
+
 struct LLMTrace {
   long frame_id = 0;
   double obs_ts = 0.0;
@@ -43,6 +48,9 @@ class Pipeline {
            const std::string& out_dir, int cv_stride = 1, int viz_every = 15,
            bool loop_video = true, std::vector<int> cv_cores = {});
 
+  // 可选：接上报客户端。传 nullptr 表示不上报，行为与接入前完全一致。
+  void set_reporter(report::Reporter* r) { reporter_ = r; }
+
   Stats run(double duration_s = 0.0);
 
  private:
@@ -69,6 +77,7 @@ class Pipeline {
 
   Stats stats_;
   std::ofstream trace_file_;
+  report::Reporter* reporter_ = nullptr;
 };
 
 }  // namespace mm

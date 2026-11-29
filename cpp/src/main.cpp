@@ -18,6 +18,7 @@
 #include "common.h"
 #include "llm.h"
 #include "pipeline.h"
+#include "report/reporter.h"
 #include "rfdetr_split.h"
 #include "stats.h"
 #include "sysinfo.h"
@@ -33,6 +34,8 @@ struct Args {
   std::string out = "output";
   std::string question;
   std::string bench_json;
+  std::string report_host = "127.0.0.1";
+  int report_port = 0;  // 0 = 关闭上报
   float threshold = 0.45f;
   int stride = 1;
   int bench = 0;
@@ -75,7 +78,9 @@ void usage() {
       "  --no-loop          do not loop the video\n"
       "  --no-zero-copy     disable RKNN I/O zero-copy (A/B)\n"
       "  --bench N          run N detections on --image and print stage latency\n"
-      "  --bench-json PATH  write the bench result to JSON\n");
+      "  --bench-json PATH  write the bench result to JSON\n"
+      "  --report-host H    report server host (default 127.0.0.1)\n"
+      "  --report-port P    report server port (0 = disabled, the default)\n");
 }
 
 Args parse(int argc, char** argv) {
@@ -94,6 +99,8 @@ Args parse(int argc, char** argv) {
     else if (k == "--stride") a.stride = std::atoi(next().c_str());
     else if (k == "--bench") a.bench = std::atoi(next().c_str());
     else if (k == "--bench-json") a.bench_json = next();
+    else if (k == "--report-host") a.report_host = next();
+    else if (k == "--report-port") a.report_port = std::atoi(next().c_str());
     else if (k == "--core-mask") a.core_mask = std::atoi(next().c_str());
     else if (k == "--cv-cores") a.cv_cores = parse_cores(next());
     else if (k == "--duration") a.duration = std::atof(next().c_str());
@@ -225,8 +232,31 @@ int main(int argc, char** argv) {
              mm::now_ms() - t0);
     }
 
+    // 上报客户端：只在 --report-port 给定时创建，默认完全不影响原有行为
+    std::unique_ptr<mm::report::Reporter> reporter;
+    if (a.report_port > 0) {
+      mm::report::ClientConfig rcfg;
+      rcfg.host = a.report_host;
+      rcfg.port = static_cast<uint16_t>(a.report_port);
+      reporter = std::make_unique<mm::report::Reporter>(rcfg);
+      reporter->start();
+      printf("[mm_edge] reporter -> %s:%d\n", rcfg.host.c_str(), a.report_port);
+    }
+
     mm::Pipeline pipe(det, llm.get(), a.video, a.out, a.stride, 15, !a.no_loop, a.cv_cores);
+    if (reporter) pipe.set_reporter(reporter.get());
     auto stats = pipe.run(a.duration);
+
+    if (reporter) {
+      reporter->stop();  // 带 flush：把缓存里没发完的帧冲出去
+      const auto rs = reporter->client().stats();
+      printf("[report] submitted=%llu sent=%llu dropped=%llu pending=%zu reconnects=%llu crc_err=%llu\n",
+             static_cast<unsigned long long>(rs.submitted),
+             static_cast<unsigned long long>(rs.sent),
+             static_cast<unsigned long long>(rs.dropped), rs.pending_frames,
+             static_cast<unsigned long long>(rs.reconnects),
+             static_cast<unsigned long long>(rs.crc_errors));
+    }
 
     printf("\n=== report ===\n");
     printf("frames=%ld infer=%ld affinity=%s\n", stats.frames_read, stats.infer_frames,

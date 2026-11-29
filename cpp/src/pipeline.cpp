@@ -14,6 +14,7 @@
 #endif
 
 #include "json.h"
+#include "report/reporter.h"
 #include "scene.h"
 #include "stats.h"
 #include "sysinfo.h"
@@ -131,6 +132,10 @@ void Pipeline::cv_loop(double duration_s) {
     obs.frame_id = frame_id;
     obs.ts = now_s();
 
+    // 检测结果先上报（高频，走 detection 通道）；LLM 的语义化预警在 llm_loop 里再补一条。
+    // publish() 只做序列化 + 入队，不碰 socket，不会拖慢 CV 线程。
+    if (reporter_) reporter_->publish(obs);
+
     ++stats_.infer_frames;
     const Timing& t = detector_.timing();
     stats_.cv_ms.push_back(t.total_ms);
@@ -209,6 +214,12 @@ void Pipeline::llm_loop() {
          << ",\"risk_level\":\"" << tr.risk_level << "\"}";
     trace_file_ << line.str() << "\n";
     trace_file_.flush();
+    // LLM 出来以后，用它的语义化描述替换规则串，作为预警帧再报一条
+    if (reporter_) {
+      Observation out = obs;
+      out.location_text = tr.text;
+      reporter_->publish(out);
+    }
     printf("[llm] frame=%ld risk=%s ttft=%.0fms total=%.0fms | %s\n", tr.frame_id,
            tr.risk_level.c_str(), tr.ttft_ms, tr.total_ms, tr.text.c_str());
   }

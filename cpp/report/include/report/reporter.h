@@ -43,7 +43,8 @@ class Reporter {
   Reporter& operator=(const Reporter&) = delete;
 
   void start();
-  void stop();
+  // 退出前把待发缓存冲干净（最多等 drain_ms），别让最后几帧被丢掉
+  void stop(int drain_ms = 2000);
 
   // 线程安全，不阻塞。
   void publish(const Observation& obs);
