@@ -78,3 +78,6 @@ if(MM_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)
 endif()
+
+# 网络上报模块：不依赖板端 SDK，任何时候都能编（含 x86 主机）。
+add_subdirectory(report)
