@@ -14,6 +14,30 @@
 - 规则层判断"人员进入危险区 / 人车过近 / 人员聚集"，LLM 只负责把确定的事实讲成人话
 - CV 线程和 LLM 线程异步，观测只保留最新一条，预警不会越积越旧
 - RKNN 输入输出走零拷贝；`--no-zero-copy` 可以切回旧路径做 A/B
+- 结果可以通过 `cpp/report` 的上报模块发给边缘管理端：自定义帧协议 + 心跳保活 + 断线重连 + 断网续传（模块独立可测，接进 `mm_edge` 只需三行，见下）
+
+## 网络上报（cpp/report）
+
+推理结果要送出去，所以单独做了一个网络模块：自定义长度前缀帧协议、`poll` 非阻塞收发、
+心跳保活、指数退避重连、断网期间本地缓存续传。纯 POSIX + STL，x86 和板端同一份代码，
+单测用 GoogleTest。
+
+```bash
+cmake -S cpp -B build -DMM_BUILD_APP=OFF -DMM_BUILD_TESTS=ON
+cmake --build build -j4 && ctest --test-dir build --output-on-failure
+./build/report/report_bench     # 延迟 + 断网补发校验
+```
+
+loopback 实测（WSL2 / Debug 构建）：
+
+```
+[bench] 正常链路  提交=1000 发送=1000 接收=1000
+[bench] 上报延迟  p50=0.07ms  p95=0.09ms  max=0.27ms  (n=1000)
+[bench] 断网期间: 待发 200 帧 / 54000 字节, 已丢弃 0
+[bench] 恢复后    重连=2 接收=200 / 期望=200
+```
+
+细节见 [cpp/report/README.md](cpp/report/README.md)。
 
 ## 跑起来
 
@@ -73,6 +97,7 @@ LLM 首 token p50 1.5s，端到端 p50 5.5s。LLM 波动比 CV 大，三次调�
 cpp/                  板端 C++ 实现
   src/                rfdetr_split / scene / llm / pipeline / main
   tests/              x86 单测（规则、Prompt、统计、JSON）
+  report/             网络上报模块（协议 / 队列 / 客户端 / 单测 / 基准）
 scripts/              x86 侧导出和转换；板端数值对齐脚本
 assets/               实测 report、bench JSON、LLM 输出
 docs/OPTIMIZATION.md  零拷贝、数值对齐和瓶颈分析
@@ -86,6 +111,8 @@ docs/NOTES.md         实现细节
 - LLM 是 Qwen2.5-1.5B 的 w8a8；w4a16 转换流程在 `docs/quantize_w4a16.md`，没有在板上跑
 - 只处理一路视频，不接摄像头流，也不做多轮对话
 - NPU 跑 backbone 时 CPU 跑 head，两段还没做流水线重叠
+- 上报模块目前是独立可测的库，还没接进 `mm_edge` 主流程（接入方式见 `cpp/report/README.md`）；
+  所以上面那些实测数字都是「模块自身」的数字，不是板端整机端到端
 
 ## 更多
 
